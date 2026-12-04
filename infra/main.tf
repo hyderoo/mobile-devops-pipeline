@@ -17,9 +17,9 @@ variable "render_owner_id" {
   type = string
 }
 
-variable "image_url" {
+variable "repo_url" {
   type    = string
-  default = "ghcr.io/hyderoo/mobile-devops-pipeline/ledger-api:latest"
+  default = "https://github.com/hyderoo/mobile-devops-pipeline"
 }
 
 provider "render" {
@@ -33,9 +33,11 @@ resource "render_web_service" "ledger_api" {
   region = "singapore"
 
   runtime_source = {
-    image = {
-      image_url = var.image_url
-      tag       = "latest"
+    docker = {
+      repo_url        = var.repo_url
+      branch          = "main"
+      dockerfile_path = "./Dockerfile"
+      context         = "backend"
     }
   }
 

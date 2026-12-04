@@ -9,7 +9,7 @@ flowchart LR
   GHA -->|build + Trivy scan| GHCR[(GHCR image)]
   GHA -->|macos-15: fastlane| IOS[LedgerKit Swift package]
   TF[Terraform] -->|render provider| Render[Render free web service]
-  GHCR --> Render
+  Repo[this repo] -->|Dockerfile build| Render
   Render -->|/metrics| Prom[Prometheus + Grafana]
   Cron[uptime workflow] -->|/health| Render
 ```
@@ -24,10 +24,14 @@ flowchart LR
 | `.github/workflows/ios.yml` | macOS runner, Fastlane lanes `test` and `build_unsigned`. Free on public repos. |
 | `ios/LedgerKit` | Swift package (rupiah formatting) with unit tests. |
 | `fastlane/Fastfile` | `test`, `build_unsigned`, and a documented `beta` lane for TestFlight. |
-| `infra/` | Terraform for a Render free web service running the GHCR image. Validated in CI. |
+| `infra/` | Terraform for the Render free web service that builds `backend/Dockerfile` from this repo. Validated in CI. |
 | `monitoring/` + `docker-compose.yml` | Local Prometheus + Grafana with an error-rate and down alert. |
 | `.github/workflows/uptime.yml` | Pings `/health` every 30 minutes. Set the `SERVICE_URL` repo variable. |
 | `docs/postmortem-template.md` | Blameless postmortem template. |
+
+## Live
+
+https://ledger-api-l58j.onrender.com/health (free tier, sleeps when idle, first request can take about a minute).
 
 ## Run it
 
