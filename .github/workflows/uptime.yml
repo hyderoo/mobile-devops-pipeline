@@ -1,0 +1,14 @@
+name: uptime
+on:
+  schedule: [{ cron: "*/30 * * * *" }]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check /health
+        env:
+          URL: ${{ vars.SERVICE_URL }}
+        run: |
+          if [ -z "$URL" ]; then echo "SERVICE_URL variable not set, skipping"; exit 0; fi
+          curl --fail --silent --show-error --max-time 30 --retry 3 --retry-delay 20 "$URL/health"

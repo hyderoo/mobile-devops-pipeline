@@ -1,0 +1,23 @@
+default_platform(:ios)
+
+platform :ios do
+  desc "Run unit tests on the Swift package"
+  lane :test do
+    sh("cd ../ios/LedgerKit && swift test")
+  end
+
+  desc "Build for the iOS simulator without code signing (no Apple Developer Program needed)"
+  lane :build_unsigned do
+    sh("mkdir -p ../build")
+    sh("cd ../ios/LedgerKit && xcodebuild -scheme LedgerKit -destination 'generic/platform=iOS Simulator' -derivedDataPath ../../build/dd CODE_SIGNING_ALLOWED=NO build")
+    sh("cd ../build && zip -qr LedgerKit-simulator.zip dd/Build/Products")
+  end
+
+  # Needs the paid Apple Developer Program, so it is documented but not run in CI.
+  desc "Upload to TestFlight (requires App Store Connect API key + match)"
+  lane :beta do
+    match(type: "appstore", readonly: true)
+    build_app(scheme: "App")
+    upload_to_testflight(api_key_path: "fastlane/asc_key.json")
+  end
+end

@@ -1,0 +1,9 @@
+groups:
+  - name: ledger-api
+    rules:
+      - alert: ApiDown
+        expr: up{job="ledger-api"} == 0
+        for: 1m
+      - alert: HighErrorRate
+        expr: rate(ledger_http_errors_total[5m]) / rate(ledger_http_requests_total[5m]) > 0.05
+        for: 5m
