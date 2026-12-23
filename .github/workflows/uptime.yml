@@ -1,14 +1,63 @@
 name: uptime
+# The Render free tier spins the service down when idle. While it boots, the edge
+# answers 502 for a while (cold starts here have taken 15s to well over a minute),
+# so a single curl fails on a healthy service. Retry with backoff inside a bounded
+# window instead: still a real check, just one that survives a cold start.
 on:
   schedule: [{ cron: "*/30 * * * *" }]
   workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: uptime
+  cancel-in-progress: false
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check /health
         env:
-          URL: ${{ vars.SERVICE_URL }}
+          SERVICE_URL: ${{ vars.SERVICE_URL }}
         run: |
-          if [ -z "$URL" ]; then echo "SERVICE_URL variable not set, skipping"; exit 0; fi
-          curl --fail --silent --show-error --max-time 30 --retry 3 --retry-delay 20 "$URL/health"
+          set -euo pipefail
+          if [ -z "${SERVICE_URL:-}" ]; then
+            echo "::error::SERVICE_URL repository variable is not set"
+            exit 1
+          fi
+          url="${SERVICE_URL%/}/health"
+          body_file="$(mktemp)"
+          err_file="$(mktemp)"
+          # 5 minutes covers a slow free-tier cold start and still fails a real outage fast.
+          started=$SECONDS
+          deadline=$(( started + 300 ))
+          delay=5
+          attempt=0
+          last_code="none"
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            attempt=$(( attempt + 1 ))
+            start=$SECONDS
+            code="$(curl --silent --show-error --output "$body_file" --write-out '%{http_code}' \
+              --max-time 45 "$url" 2>"$err_file")" || code="000"
+            took=$(( SECONDS - start ))
+            body="$(head -c 200 "$body_file" | tr -d '\n')"
+            last_code="$code"
+            echo "attempt ${attempt}: http=${code} in ${took}s body=${body:-<empty>}"
+            if [ "$code" = "200" ] && printf '%s' "$body" | grep -q '"status":"ok"'; then
+              echo "health check passed after ${attempt} attempt(s)"
+              exit 0
+            fi
+            if [ -s "$err_file" ]; then
+              sed 's/^/  curl: /' "$err_file"
+            fi
+            if [ $(( SECONDS + delay )) -ge "$deadline" ]; then
+              break
+            fi
+            echo "retrying in ${delay}s"
+            sleep "$delay"
+            if [ "$delay" -lt 30 ]; then
+              delay=$(( delay * 2 ))
+            fi
+          done
+          echo "::error::/health never returned 200 with status ok: ${attempt} attempt(s) in $(( SECONDS - started ))s, last HTTP code ${last_code}"
+          exit 1
