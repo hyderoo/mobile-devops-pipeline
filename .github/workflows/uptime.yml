@@ -1,8 +1,9 @@
 name: uptime
-# The Render free tier spins the service down when idle. While it boots, the edge
-# answers 502 for a while (cold starts here have taken 15s to well over a minute),
-# so a single curl fails on a healthy service. Retry with backoff inside a bounded
-# window instead: still a real check, just one that survives a cold start.
+# Render's free tier spins the service down when idle, so the next request has to
+# boot it again. Until that boot finishes the edge answers 502, and answers 429 if
+# requests arrive faster than it likes; boots here have run past five minutes. So
+# keep asking, slowly and for long enough to cover a boot, and fail only when the
+# service really never came back.
 on:
   schedule: [{ cron: "*/30 * * * *" }]
   workflow_dispatch:
@@ -14,9 +15,9 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Check /health
+      - name: Wake the service and check /health
         env:
           SERVICE_URL: ${{ vars.SERVICE_URL }}
         run: |
@@ -28,12 +29,14 @@ jobs:
           url="${SERVICE_URL%/}/health"
           body_file="$(mktemp)"
           err_file="$(mktemp)"
-          # 5 minutes covers a slow free-tier cold start and still fails a real outage fast.
+          # A cold boot of the free instance has taken over five minutes here, so the
+          # window covers a boot; a real outage still fails, just later than before.
           started=$SECONDS
-          deadline=$(( started + 300 ))
-          delay=5
+          deadline=$(( started + 720 ))
+          delay=15
           attempt=0
           last_code="none"
+          answered=0
           while [ "$SECONDS" -lt "$deadline" ]; do
             attempt=$(( attempt + 1 ))
             start=$SECONDS
@@ -43,21 +46,32 @@ jobs:
             body="$(head -c 200 "$body_file" | tr -d '\n')"
             last_code="$code"
             echo "attempt ${attempt}: http=${code} in ${took}s body=${body:-<empty>}"
-            if [ "$code" = "200" ] && printf '%s' "$body" | grep -q '"status":"ok"'; then
-              echo "health check passed after ${attempt} attempt(s)"
-              exit 0
+            if [ "$code" = "200" ]; then
+              answered=1
+              if printf '%s' "$body" | grep -q '"status":"ok"'; then
+                echo "health check passed after ${attempt} attempt(s) in $(( SECONDS - started ))s"
+                exit 0
+              fi
             fi
             if [ -s "$err_file" ]; then
               sed 's/^/  curl: /' "$err_file"
+            fi
+            # 429 means the edge is already busy waking the instance: back off harder.
+            if [ "$code" = "429" ] && [ "$delay" -lt 60 ]; then
+              delay=60
             fi
             if [ $(( SECONDS + delay )) -ge "$deadline" ]; then
               break
             fi
             echo "retrying in ${delay}s"
             sleep "$delay"
-            if [ "$delay" -lt 30 ]; then
-              delay=$(( delay * 2 ))
+            if [ "$delay" -lt 45 ]; then
+              delay=$(( delay + 10 ))
             fi
           done
-          echo "::error::/health never returned 200 with status ok: ${attempt} attempt(s) in $(( SECONDS - started ))s, last HTTP code ${last_code}"
+          if [ "$answered" = "0" ]; then
+            echo "::error::service never came up: ${attempt} attempt(s) in $(( SECONDS - started ))s, last HTTP code ${last_code} (free tier still booting, or it is down)"
+          else
+            echo "::error::/health answered without status ok: ${attempt} attempt(s) in $(( SECONDS - started ))s, last body ${body:-<empty>}"
+          fi
           exit 1
