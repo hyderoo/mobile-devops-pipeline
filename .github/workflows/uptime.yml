@@ -1,9 +1,11 @@
 name: uptime
-# Render's free tier spins the service down when idle, so the next request has to
-# boot it again. Until that boot finishes the edge answers 502, and answers 429 if
-# requests arrive faster than it likes; boots here have run past five minutes. So
-# keep asking, slowly and for long enough to cover a boot, and fail only when the
-# service really never came back.
+# Render spins this free service down after 15 minutes without traffic, and the
+# next request has to wake it. Waking is not free to retry: a burst of requests
+# gets answered 429 with `x-render-routing: hibernate-rate-limited`, and the
+# service stays down while it lasts. That is how earlier runs failed - ten to
+# fourteen requests in five minutes, then a single request sent right after them
+# got a healthy answer in about fifteen seconds. So: ask once, wait quietly for
+# a while, ask again, and log Render's routing header so a real failure says why.
 on:
   schedule: [{ cron: "*/30 * * * *" }]
   workflow_dispatch:
@@ -28,50 +30,40 @@ jobs:
           fi
           url="${SERVICE_URL%/}/health"
           body_file="$(mktemp)"
-          err_file="$(mktemp)"
-          # A cold boot of the free instance has taken over five minutes here, so the
-          # window covers a boot; a real outage still fails, just later than before.
+          head_file="$(mktemp)"
+          # Ten minutes covers a wake with room to spare; a request held through a
+          # wake can itself take 90s, so the deadline only gates the next attempt.
           started=$SECONDS
-          deadline=$(( started + 720 ))
-          delay=15
+          deadline=$(( started + 600 ))
+          delay=60
           attempt=0
           last_code="none"
-          answered=0
+          last_routing="none"
           while [ "$SECONDS" -lt "$deadline" ]; do
             attempt=$(( attempt + 1 ))
-            start=$SECONDS
-            code="$(curl --silent --show-error --output "$body_file" --write-out '%{http_code}' \
-              --max-time 45 "$url" 2>"$err_file")" || code="000"
-            took=$(( SECONDS - start ))
+            code="$(curl --silent --show-error --output "$body_file" --dump-header "$head_file" \
+              --write-out '%{http_code}' --max-time 90 -H 'Accept: application/json' "$url")" || code="000"
+            routing="$(awk 'BEGIN{IGNORECASE=1} /^x-render-routing:/ {gsub(/\r/,""); print $2}' "$head_file" | tail -1)"
             body="$(head -c 200 "$body_file" | tr -d '\n')"
             last_code="$code"
-            echo "attempt ${attempt}: http=${code} in ${took}s body=${body:-<empty>}"
-            if [ "$code" = "200" ]; then
-              answered=1
-              if printf '%s' "$body" | grep -q '"status":"ok"'; then
-                echo "health check passed after ${attempt} attempt(s) in $(( SECONDS - started ))s"
-                exit 0
-              fi
-            fi
-            if [ -s "$err_file" ]; then
-              sed 's/^/  curl: /' "$err_file"
-            fi
-            # 429 means the edge is already busy waking the instance: back off harder.
-            if [ "$code" = "429" ] && [ "$delay" -lt 60 ]; then
-              delay=60
+            last_routing="${routing:-none}"
+            echo "attempt ${attempt} at $(( SECONDS - started ))s: http=${code} x-render-routing=${last_routing} body=${body:-<empty>}"
+            if [ "$code" = "200" ] && printf '%s' "$body" | grep -q '"status":"ok"'; then
+              echo "health check passed after ${attempt} attempt(s) in $(( SECONDS - started ))s"
+              exit 0
             fi
             if [ $(( SECONDS + delay )) -ge "$deadline" ]; then
               break
             fi
-            echo "retrying in ${delay}s"
+            # A refused wake request (429) needs more room than a slow one.
+            if [ "$last_code" = "429" ] && [ "$delay" -lt 120 ]; then
+              delay=120
+            fi
+            echo "waiting ${delay}s before the next attempt"
             sleep "$delay"
-            if [ "$delay" -lt 45 ]; then
-              delay=$(( delay + 10 ))
+            if [ "$delay" -lt 120 ]; then
+              delay=$(( delay + 30 ))
             fi
           done
-          if [ "$answered" = "0" ]; then
-            echo "::error::service never came up: ${attempt} attempt(s) in $(( SECONDS - started ))s, last HTTP code ${last_code} (free tier still booting, or it is down)"
-          else
-            echo "::error::/health answered without status ok: ${attempt} attempt(s) in $(( SECONDS - started ))s, last body ${body:-<empty>}"
-          fi
+          echo "::error::/health never returned 200 with status ok: ${attempt} attempt(s) in $(( SECONDS - started ))s, last HTTP code ${last_code}, x-render-routing ${last_routing}"
           exit 1
